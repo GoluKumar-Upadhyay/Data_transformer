@@ -5,6 +5,7 @@ import faiss
 import os
 import torch
 from transformers import BertTokenizer, BertModel
+import re  # <-- needed for strict code checking
 
 app = Flask(__name__)
 
@@ -68,15 +69,28 @@ def cosine_sim(a, b):
 def format_score_as_percent(score):
     return f"{int(round(score * 100))}%"
 
+def is_strict_code(query):
+    """
+    Only treat input as a code if it contains digits (with optional dot)
+    and **nothing else** (no letters or spaces)
+    """
+    return bool(re.fullmatch(r"\d+(?:\.\d+)*", query.strip()))
+
+# ===================== Search Function =====================
 def search_nco_data(user_input, df, index, top_k=5):
     user_input = user_input.strip()
     results = []
-    user_embedding = get_bert_embedding(user_input)
-    user_embedding = user_embedding / np.linalg.norm(user_embedding)
 
-    # Exact match on title_Code
-    exact_code_matches = df[df['title_Code'].str.strip() == user_input]
-    if not exact_code_matches.empty:
+    # ---------- Strict code search ----------
+    if is_strict_code(user_input):
+        exact_code_matches = df[df['title_Code'].str.strip() == user_input]
+        
+        if exact_code_matches.empty:
+            return [{"warning": f"Code '{user_input}' not found in dataset"}]
+        
+        user_embedding = get_bert_embedding(user_input)
+        user_embedding = user_embedding / np.linalg.norm(user_embedding)
+        
         for _, row in exact_code_matches.iterrows():
             row_emb = row['bert_embedding']
             row_emb = row_emb / np.linalg.norm(row_emb)
@@ -85,10 +99,14 @@ def search_nco_data(user_input, df, index, top_k=5):
                 'Title_Code': row['title_Code'],
                 'Title': row['title_x'],
                 'Score': format_score_as_percent(score),
-                'Description': row['Description'][:500] + '...'
+                'Description': (row['Description'][:500] + '...') if isinstance(row['Description'], str) else ''
             })
         return results
 
+    # ---------- Non-code / Text search ----------
+    user_embedding = get_bert_embedding(user_input)
+    user_embedding = user_embedding / np.linalg.norm(user_embedding)
+    
     # Exact match on title (case-insensitive)
     exact_title_matches = df[df['title_x'].str.lower().str.strip() == user_input.lower()]
     if not exact_title_matches.empty:
@@ -100,7 +118,7 @@ def search_nco_data(user_input, df, index, top_k=5):
                 'Title_Code': row['title_Code'],
                 'Title': row['title_x'],
                 'Score': format_score_as_percent(score),
-                'Description': row['Description'][:500] + '...'
+                'Description': (row['Description'][:500] + '...') if isinstance(row['Description'], str) else ''
             })
         return results
 
@@ -117,21 +135,22 @@ def search_nco_data(user_input, df, index, top_k=5):
                 'Title_Code': row['title_Code'],
                 'Title': row['title_x'],
                 'Score': format_score_as_percent(score),
-                'Description': row['Description'][:500] + '...'
+                'Description': (row['Description'][:500] + '...') if isinstance(row['Description'], str) else ''
             })
         return results
 
-    
+    # FAISS similarity search
     index.nprobe = 10
     D, I = index.search(np.array([user_embedding]).astype('float32'), top_k)
     for dist, idx in zip(D[0], I[0]):
         row = df.iloc[idx]
-        score = dist
+        if pd.isna(row['title_x']) or pd.isna(row['Description']):
+            continue
         results.append({
             'Title_Code': row['title_Code'],
             'Title': row['title_x'],
-            'Score': format_score_as_percent(score),
-            'Description': row['Description'][:500] + '...'
+            'Score': format_score_as_percent(dist),
+            'Description': (row['Description'][:500] + '...') if isinstance(row['Description'], str) else ''
         })
 
     return results
@@ -151,4 +170,4 @@ def search():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))  
-    app.run(debug=True, host='0.0.0.0', port=port)
+    app.run(debug=True, host='0.0.0.0', port=port) 
